@@ -125,6 +125,7 @@ export async function updatePrivacy(req, res) {
       discoverable,
       story,
       storyViewers,
+      storyExcludedViewers,
       typingIndicator,
       profileVisibility,
       birthdayVisibility,
@@ -168,11 +169,14 @@ export async function updatePrivacy(req, res) {
     if (discoverable !== undefined && !['everyone', 'nobody'].includes(discoverable)) {
       return res.status(400).json({ success: false, error: 'Invalid discoverable privacy setting' });
     }
-    if (story !== undefined && !['everyone', 'friends', 'nobody', 'selected'].includes(story)) {
+    if (story !== undefined && !['everyone', 'friends', 'friends_except', 'nobody', 'selected'].includes(story)) {
       return res.status(400).json({ success: false, error: 'Invalid story privacy setting' });
     }
     if (storyViewers !== undefined && !Array.isArray(storyViewers)) {
       return res.status(400).json({ success: false, error: 'storyViewers must be an array of user IDs' });
+    }
+    if (storyExcludedViewers !== undefined && !Array.isArray(storyExcludedViewers)) {
+      return res.status(400).json({ success: false, error: 'storyExcludedViewers must be an array of user IDs' });
     }
     if (profileVisibility !== undefined && !['everyone', 'friends', 'onlyMe'].includes(profileVisibility)) {
       return res.status(400).json({ success: false, error: 'Invalid profileVisibility privacy setting' });
@@ -364,7 +368,7 @@ function applyPrivacyPatch(user, privacy) {
   const readOk = ['everyone', 'friends', 'nobody'];
   const onlineStatusOk = ['everyone', 'friends', 'selected'];
   const whoOk = ['everyone', 'friends', 'friendsOfFriends'];
-  const storyOk = ['everyone', 'friends', 'nobody', 'selected']; 
+  const storyOk = ['everyone', 'friends', 'friends_except', 'nobody', 'selected']; 
   const discoverOk = ['everyone', 'nobody'];
   const profileVisibilityOk = ['everyone', 'friends', 'onlyMe'];
   const birthdayVisibilityOk = ['everyone', 'friends', 'onlyMe'];
@@ -435,6 +439,15 @@ function applyPrivacyPatch(user, privacy) {
       if (id && friendSet.has(String(id))) next.push(id);
     }
     user.privacy.storyViewers = next;
+  }
+  if (Array.isArray(privacy.storyExcludedViewers)) {
+    const friendSet = new Set((user.friends || []).map((id) => String(id)));
+    const next = [];
+    for (const raw of privacy.storyExcludedViewers) {
+      const id = toObjectId(raw);
+      if (id && friendSet.has(String(id))) next.push(id);
+    }
+    user.privacy.storyExcludedViewers = next;
   }
   if (profileVisibilityOk.includes(privacy.profileVisibility)) {
     user.privacy.profileVisibility = privacy.profileVisibility;
@@ -626,6 +639,45 @@ export async function unmuteChat(req, res) {
     user.mutedChats = (user.mutedChats || []).filter((m) => m.conversationKey !== key);
     await user.save();
 
+    res.json({ success: true, data: user.toSelfJSON() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+/** Mute a contact's status updates for the calling user. */
+export async function muteUserStatus(req, res) {
+  try {
+    const targetId = toObjectId(req.body?.userId);
+    if (!targetId) {
+      return res.status(400).json({ success: false, error: 'Valid userId is required' });
+    }
+    if (targetId.equals(req.user._id)) {
+      return res.status(400).json({ success: false, error: 'Cannot mute your own status' });
+    }
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { $addToSet: { mutedStatusUsers: targetId } },
+      { new: true }
+    );
+    res.json({ success: true, data: user.toSelfJSON() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+/** Unmute a contact's status updates for the calling user. */
+export async function unmuteUserStatus(req, res) {
+  try {
+    const targetId = toObjectId(req.params.userId || req.body?.userId);
+    if (!targetId) {
+      return res.status(400).json({ success: false, error: 'Valid userId is required' });
+    }
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { $pull: { mutedStatusUsers: targetId } },
+      { new: true }
+    );
     res.json({ success: true, data: user.toSelfJSON() });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

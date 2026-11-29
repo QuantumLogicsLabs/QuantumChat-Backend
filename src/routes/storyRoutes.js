@@ -8,6 +8,7 @@ import {
   listMyDrafts,
   listStories,
   listMyArchive,
+  listStoryAudienceKeys,
   markStoryViewed,
   publishStory,
   updateStory,
@@ -24,6 +25,7 @@ router.use(requireAuthLean);
 router.get('/', listStories);
 router.get('/mine/drafts', listMyDrafts);
 router.get('/mine/archive', listMyArchive);
+router.get('/audience-keys', listStoryAudienceKeys);
 router.post('/', storyUpload.single('file'), createStory);
 router.get('/:id', getStoryById);
 router.patch('/:id', updateStory);
