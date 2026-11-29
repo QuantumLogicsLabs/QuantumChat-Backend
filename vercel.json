@@ -6,6 +6,12 @@
       "destination": "/api"
     }
   ],
+  "crons": [
+    {
+      "path": "/api/cron/stories-publish",
+      "schedule": "* * * * *"
+    }
+  ],
   "functions": {
     "api/index.js": {
       "includeFiles": "{src/**,server.js}"

@@ -105,6 +105,16 @@ function hashAnonymousViewer(storyId, viewerId) {
     .digest('hex');
 }
 
+/** True if this viewer has already viewed this story (named or anonymous). */
+function hasViewerViewed(story, viewerId) {
+  const vId = String(viewerId);
+  if ((story.views || []).some((v) => String(v.user?._id || v.user) === vId)) {
+    return true;
+  }
+  const hash = hashAnonymousViewer(story._id, viewerId);
+  return (story.anonymousViewerHashes || []).includes(hash);
+}
+
 /** True if this viewer has already fully consumed a viewOnce story (named or anonymous). */
 function hasViewerConsumed(story, viewerId) {
   const namedConsumed = (story.views || []).some(
@@ -165,6 +175,7 @@ function storyOwnerPayload(story, userDoc) {
   return {
     ...story.toPublicJSON(),
     mentions: visibleMentions(story, story.user?._id || story.user),
+    viewed: true,
     user: {
       id: userDoc?._id || story.user,
       username: userDoc?.username || 'User',
@@ -178,6 +189,96 @@ function assertLiveOrOwner(story, viewerId) {
   const ownerId = String(story.user?._id || story.user);
   if (status === 'published') return true;
   return ownerId === String(viewerId);
+}
+
+async function viewerCanAccessStory(story, viewerId) {
+  const ownerId = String(story.user?._id || story.user);
+  if (ownerId === String(viewerId)) return true;
+
+  const populatedOwner =
+    story.user && typeof story.user === 'object' && story.user.privacy
+      ? story.user
+      : null;
+  const owner = populatedOwner || await User.findById(ownerId).select('friends privacy');
+  if (!owner) return false;
+
+  const privacy = owner.privacy?.story || 'everyone';
+  const friends = (owner.friends || []).map((id) => String(id?._id || id));
+  const selected = (owner.privacy?.storyViewers || []).map((id) => String(id?._id || id));
+  const excluded = (owner.privacy?.storyExcludedViewers || []).map((id) => String(id?._id || id));
+  const isFriend = friends.includes(String(viewerId));
+
+  if (privacy === 'nobody') return false;
+  if (privacy === 'friends' && !isFriend) return false;
+  if (privacy === 'friends_except' && (!isFriend || excluded.includes(String(viewerId)))) return false;
+  if (privacy === 'selected' && (!isFriend || !selected.includes(String(viewerId)))) return false;
+
+  return true;
+}
+
+async function recordStoryView(req, story) {
+  const ownerId = String(story.user?._id || story.user);
+  const viewerId = String(req.user._id);
+  const wantsAnonymous = Boolean(req.user.privacy?.viewStoriesAnonymously);
+  let wasNewView = false;
+
+  if (wantsAnonymous) {
+    const hash = hashAnonymousViewer(story._id, req.user._id);
+    const result = await Story.updateOne(
+      { _id: story._id, anonymousViewerHashes: { $ne: hash } },
+      { $push: { anonymousViewerHashes: hash }, $inc: { anonymousViewCount: 1 } },
+    );
+    wasNewView = result.modifiedCount === 1;
+  } else {
+    const result = await Story.updateOne(
+      { _id: story._id, 'views.user': { $ne: req.user._id } },
+      {
+        $push: {
+          views: {
+            user: req.user._id,
+            viewedAt: new Date(),
+            consumed: Boolean(story.viewOnce),
+          },
+        },
+      },
+    );
+    wasNewView = result.modifiedCount === 1;
+  }
+
+  if (wasNewView) {
+    const io = req.app.get('io');
+    if (io) {
+      const [updated, owner] = await Promise.all([
+        Story.findById(story._id).select('views anonymousViewCount'),
+        User.findById(ownerId).select('privacy.viewStoriesAnonymously'),
+      ]);
+      const totalViewerCount =
+        (updated?.views?.length || 0) + (updated?.anonymousViewCount || 0);
+      const ownerHidesViewers = Boolean(owner?.privacy?.viewStoriesAnonymously);
+
+      if (wantsAnonymous || ownerHidesViewers) {
+        io.to(ownerId).emit('story:viewed', {
+          storyId: String(story._id),
+          anonymous: true,
+          viewedAt: new Date().toISOString(),
+          viewerCount: totalViewerCount,
+        });
+      } else {
+        io.to(ownerId).emit('story:viewed', {
+          storyId: String(story._id),
+          viewer: {
+            id: viewerId,
+            username: req.user.username,
+            hasAvatar: Boolean(req.user.avatarPath),
+          },
+          viewedAt: new Date().toISOString(),
+          viewerCount: totalViewerCount,
+        });
+      }
+    }
+  }
+
+  return wasNewView;
 }
 
 function parseEnvelopes(raw) {
@@ -213,6 +314,63 @@ function parseEnvelopes(raw) {
   return out;
 }
 
+export async function listStoryAudienceKeys(req, res) {
+  try {
+    const rawLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Math.min(Math.max(rawLimit || 100, 1), 100);
+    const cursor = req.query.cursor ? req.query.cursor : null;
+    if (cursor && !mongoose.isValidObjectId(cursor)) {
+      return res.status(400).json({ success: false, error: 'Invalid audience cursor' });
+    }
+
+    const owner = req.user;
+    const privacy = owner.privacy?.story || 'everyone';
+    const blockedIds = (owner.blockedUsers || []).map((id) => String(id));
+    const friendIds = (owner.friends || []).map((id) => String(id));
+    const selectedIds = (owner.privacy?.storyViewers || []).map((id) => String(id));
+    const excludedIds = (owner.privacy?.storyExcludedViewers || []).map((id) => String(id));
+    const allowedIds =
+      privacy === 'nobody'
+        ? []
+        : privacy === 'friends'
+          ? friendIds
+          : privacy === 'friends_except'
+            ? friendIds.filter((id) => !excludedIds.includes(id))
+            : privacy === 'selected'
+              ? friendIds.filter((id) => selectedIds.includes(id))
+              : null;
+
+    const filter = {
+      _id: { $ne: owner._id, ...(cursor ? { $gt: cursor } : {}) },
+      blockedUsers: { $ne: owner._id },
+    };
+    if (blockedIds.length) filter._id.$nin = [owner._id, ...blockedIds];
+    if (allowedIds) filter._id.$in = allowedIds;
+
+    const recipients = await User.find(filter)
+      .sort({ _id: 1 })
+      .limit(limit + 1)
+      .select('_id username publicKeys');
+    const hasMore = recipients.length > limit;
+    const page = hasMore ? recipients.slice(0, limit) : recipients;
+
+    res.json({
+      success: true,
+      data: page.map((recipient) => ({
+        id: String(recipient._id),
+        username: recipient.username,
+        publicKeys: (recipient.publicKeys || []).map((key) => String(key).toLowerCase()),
+      })),
+      meta: {
+        hasMore,
+        nextCursor: page.length ? String(page[page.length - 1]._id) : null,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
 export async function createStory(req, res) {
   try {
     const rawClientStoryId = req.body.clientStoryId;
@@ -241,6 +399,12 @@ export async function createStory(req, res) {
     }
 
     const sealed = parseSealedFlag(req.body.sealed);
+    if (!sealed) {
+      return res.status(400).json({
+        success: false,
+        error: 'Stories must be encrypted before upload',
+      });
+    }
     const declaredMime = typeof req.body.mimetype === 'string' ? req.body.mimetype.trim() : '';
     const mimetype = sealed && declaredMime ? declaredMime : req.file.mimetype;
     const mediaType =
@@ -321,12 +485,20 @@ export async function createStory(req, res) {
         const selectedSet = new Set(
           (req.user.privacy?.storyViewers || []).map((id) => String(id))
         );
+        const excludedSet = new Set(
+          (req.user.privacy?.storyExcludedViewers || []).map((id) => String(id))
+        );
         const disallowed = envelopes.find((e) => {
           const viewerId = String(e.user);
           if (viewerId === authorId) return false;
           if (storyPrivacy === 'nobody') return true;
           if (storyPrivacy === 'friends') return !friendSet.has(viewerId);
-          if (storyPrivacy === 'selected') return !selectedSet.has(viewerId);
+          if (storyPrivacy === 'friends_except') {
+            return !friendSet.has(viewerId) || excludedSet.has(viewerId);
+          }
+          if (storyPrivacy === 'selected') {
+            return !friendSet.has(viewerId) || !selectedSet.has(viewerId);
+          }
           return false;
         });
         if (disallowed) {
@@ -346,18 +518,12 @@ export async function createStory(req, res) {
     // Sealed ciphertext must not keep image/video extensions — Cloudinary can
     // mis-route raw blobs that look like media by name. Use .enc (same as
     // chat attachments). Do NOT use .bin — Cloudinary rejects that extension.
-    const safeExt = sealed
-      ? '.enc'
-      : ext === '.svg'
-        ? ''
-        : ext;
+    const safeExt = '.enc';
     const objectName = newObjectName('stories', safeExt);
     const stored = await getStorage().put(
       req.file.buffer,
       objectName,
-      sealed
-        ? 'application/octet-stream'
-        : mimetype || req.file.mimetype || 'application/octet-stream',
+      'application/octet-stream',
       String(req.user._id)
     );
 
@@ -392,8 +558,8 @@ export async function createStory(req, res) {
       sealed,
       allowReplies,
       viewOnce,
-      contentIv: sealed ? contentIv : undefined,
-      envelopes: sealed ? envelopes : undefined,
+      contentIv,
+      envelopes,
     });
 
     if (story.mentions?.length) {
@@ -403,9 +569,7 @@ export async function createStory(req, res) {
 
     if (status === 'published') {
       const io = req.app.get('io');
-      if (io) {
-        io.emit('story:new', { ...payload, mentions: visibleMentions(story, null) });
-      }
+      if (io) io.emit('story:new', { id: String(story._id) });
       await sendStoryMentionMessages(io, story);
     }
 
@@ -424,7 +588,7 @@ export async function listStories(req, res) {
       expiresAt: { $gt: now },
     })
       .sort({ createdAt: -1 })
-      .populate('user', 'username avatarPath')
+      .populate('user', 'username avatarPath friends privacy')
       .populate('mentions.user', 'username avatarPath');
 
     const viewerId = String(req.user._id);
@@ -450,12 +614,12 @@ export async function listStories(req, res) {
       const ownerId = String(story.user?._id || story.user);
       if (blocked.has(ownerId)) continue;
       if (reverseBlocked.has(ownerId)) continue;
+      if (!(await viewerCanAccessStory(story, viewerId))) continue;
+      if (
+        story.sealed &&
+        !(story.envelopes || []).some((envelope) => String(envelope.user) === viewerId)
+      ) continue;
       if (story.viewOnce && ownerId !== viewerId && hasViewerConsumed(story, viewerId)) continue;
-      if (story.sealed) {
-        const envelopes = story.envelopes || [];
-        const allowed = envelopes.some((e) => String(e.user) === viewerId);
-        if (!allowed) continue;
-      }
       filtered.push({
         ...(() => {
           const pub = story.toPublicJSON();
@@ -465,6 +629,7 @@ export async function listStories(req, res) {
           return pub;
         })(),
         mentions: visibleMentions(story, viewerId),
+        viewed: ownerId === viewerId ? true : hasViewerViewed(story, viewerId),
         user: {
           id: ownerId,
           username: story.user?.username || 'User',
@@ -503,7 +668,9 @@ export async function getStoryById(req, res) {
     if (!mongoose.isValidObjectId(id)) {
       return res.status(400).json({ success: false, error: 'Invalid story id' });
     }
-    const story = await Story.findById(id).populate('user', 'username avatarPath');
+    const story = await Story.findById(id)
+      .populate('user', 'username avatarPath friends privacy')
+      .populate('mentions.user', 'username avatarPath');
     const ownerId = story ? String(story.user?._id || story.user) : null;
     const viewerId = String(req.user._id);
     const viewerIsOwner = Boolean(story) && ownerId === viewerId;
@@ -511,6 +678,9 @@ export async function getStoryById(req, res) {
       return res.status(404).json({ success: false, error: 'Story not found or expired' });
     }
     if (!assertLiveOrOwner(story, viewerId)) {
+      return res.status(404).json({ success: false, error: 'Story not found or expired' });
+    }
+    if ((story.status || 'published') === 'published' && !(await viewerCanAccessStory(story, viewerId))) {
       return res.status(404).json({ success: false, error: 'Story not found or expired' });
     }
     if (await areUsersBlocked(req.user._id, ownerId)) {
@@ -534,6 +704,8 @@ export async function getStoryById(req, res) {
       success: true,
       data: {
         ...pub,
+        mentions: visibleMentions(story, viewerId),
+        viewed: ownerId === viewerId ? true : hasViewerViewed(story, viewerId),
         user: {
           id: ownerId,
           username: story.user?.username || 'User',
@@ -591,7 +763,7 @@ export async function reshareStory(req, res) {
 
     const payload = storyOwnerPayload(story, req.user);
     const io = req.app.get('io');
-    if (io) io.emit('story:new', payload);
+    if (io) io.emit('story:new', { id: String(story._id) });
 
     res.json({ success: true, data: payload });
   } catch (err) {
@@ -617,6 +789,9 @@ export async function getStoryMedia(req, res) {
     if (await areUsersBlocked(req.user._id, story.user)) {
       return res.status(403).json({ success: false, error: 'Not allowed' });
     }
+    if (!(await viewerCanAccessStory(story, viewerId))) {
+      return res.status(404).json({ success: false, error: 'Story not found or expired' });
+    }
 
     if (story.viewOnce && !viewerIsOwner && hasViewerConsumed(story, viewerId)) {
       return res.status(404).json({ success: false, error: 'Story not found or expired' });
@@ -635,6 +810,12 @@ export async function getStoryMedia(req, res) {
     }
 
     const bytes = await readStoredObject(story.storagePath, story.storageProvider);
+    if (story.viewOnce && !viewerIsOwner) {
+      const recorded = await recordStoryView(req, story);
+      if (!recorded) {
+        return res.status(404).json({ success: false, error: 'Story not found or expired' });
+      }
+    }
     if (story.sealed) {
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader('Content-Disposition', 'attachment');
@@ -691,63 +872,18 @@ export async function markStoryViewed(req, res) {
     if (await areUsersBlocked(req.user._id, ownerId)) {
       return res.status(403).json({ success: false, error: 'Not allowed' });
     }
-
-    // Server decides anonymity from the account setting — never trust a client-sent flag,
-    // since that would let someone toggle it off just to peek at their own viewer list.
-    const wantsAnonymous = Boolean(req.user.privacy?.viewStoriesAnonymously);
-    let wasNewView = false;
-
-    if (wantsAnonymous) {
-      const hash = hashAnonymousViewer(story._id, req.user._id);
-      const result = await Story.updateOne(
-        { _id: id, anonymousViewerHashes: { $ne: hash } },
-        { $push: { anonymousViewerHashes: hash }, $inc: { anonymousViewCount: 1 } }
-      );
-      wasNewView = result.modifiedCount === 1;
-    } else {
-      const result = await Story.updateOne(
-        { _id: id, 'views.user': { $ne: req.user._id } },
-        {
-          $push: {
-            views: { user: req.user._id, viewedAt: new Date(), consumed: Boolean(story.viewOnce) },
-          },
-        }
-      );
-      wasNewView = result.modifiedCount === 1;
+    if (!(await viewerCanAccessStory(story, viewerId))) {
+      return res.status(404).json({ success: false, error: 'Story not found or expired' });
+    }
+    if (
+      story.sealed &&
+      !(story.envelopes || []).some((envelope) => String(envelope.user) === viewerId)
+    ) {
+      return res.status(404).json({ success: false, error: 'Story not found or expired' });
     }
 
-    if (wasNewView) {
-      const io = req.app.get('io');
-      if (io) {
-        const [updated, owner] = await Promise.all([
-          Story.findById(id).select('views anonymousViewCount'),
-          User.findById(ownerId).select('privacy.viewStoriesAnonymously'),
-        ]);
-        const totalViewerCount =
-          (updated?.views?.length || 0) + (updated?.anonymousViewCount || 0);
-        const ownerHidesViewers = Boolean(owner?.privacy?.viewStoriesAnonymously);
-
-        if (wantsAnonymous || ownerHidesViewers) {
-          io.to(ownerId).emit('story:viewed', {
-            storyId: String(story._id),
-            anonymous: true,
-            viewedAt: new Date().toISOString(),
-            viewerCount: totalViewerCount,
-          });
-        } else {
-          io.to(ownerId).emit('story:viewed', {
-            storyId: String(story._id),
-            viewer: {
-              id: viewerId,
-              username: req.user.username,
-              hasAvatar: Boolean(req.user.avatarPath),
-            },
-            viewedAt: new Date().toISOString(),
-            viewerCount: totalViewerCount,
-          });
-        }
-      }
-    }
+    // Server decides anonymity from the account setting, never a client flag.
+    const wasNewView = await recordStoryView(req, story);
 
     res.json({ success: true, data: { recorded: wasNewView } });
   } catch (err) {
@@ -919,7 +1055,7 @@ export async function publishStory(req, res) {
     }
     const payload = storyOwnerPayload(story, req.user);
     const io = req.app.get('io');
-    if (io) io.emit('story:new', { ...payload, mentions: visibleMentions(story, null) });
+    if (io) io.emit('story:new', { id: String(story._id) });
     await sendStoryMentionMessages(io, story);
 
     res.json({ success: true, data: payload });

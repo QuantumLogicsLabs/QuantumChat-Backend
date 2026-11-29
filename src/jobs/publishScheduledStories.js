@@ -20,34 +20,26 @@ export async function publishDueStories(io) {
   let published = 0;
   for (const story of due) {
     const ttl = story.ttlMs || Story.ttlMs;
-    story.status = 'published';
-    story.expiresAt = new Date(now.getTime() + ttl);
-    if (!story.publishAt) story.publishAt = now;
-    await story.save();
+    const claimed = await Story.findOneAndUpdate(
+      {
+        _id: story._id,
+        status: 'scheduled',
+        publishAt: { $lte: now },
+      },
+      {
+        $set: {
+          status: 'published',
+          publishAt: story.publishAt || now,
+          expiresAt: new Date(now.getTime() + ttl),
+        },
+      },
+      { new: true },
+    );
+    if (!claimed) continue;
     published += 1;
 
-    const owner = story.user;
-    const mentions = Array.isArray(story.mentions) ? story.mentions : [];
-
     if (io) {
-      io.emit('story:new', {
-        ...story.toPublicJSON(),
-        mentions: mentions
-          .filter((m) => m.visibility === 'public')
-          .map((m) => ({
-            user: {
-              id: m.user?._id || m.user,
-              username: m.user?.username || 'User',
-              hasAvatar: Boolean(m.user?.avatarPath),
-            },
-            visibility: m.visibility,
-          })),
-        user: {
-          id: owner?._id || story.user,
-          username: owner?.username || 'User',
-          hasAvatar: Boolean(owner?.avatarPath),
-        },
-      });
+      io.emit('story:new', { id: String(claimed._id) });
     }
 
     await sendStoryMentionMessages(io, story);

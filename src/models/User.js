@@ -37,10 +37,11 @@ const privacySchema = new mongoose.Schema(
     },
     story: {
       type: String,
-      enum: ['everyone', 'friends', 'nobody', 'selected'],
+      enum: ['everyone', 'friends', 'friends_except', 'nobody', 'selected'],
       default: 'everyone',
     },
     storyViewers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    storyExcludedViewers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     profileVisibility: {
       type: String,
       enum: ['everyone', 'friends', 'onlyMe'],
@@ -373,6 +374,7 @@ const userSchema = new mongoose.Schema(
       type: [mutedChatSchema],
       default: [],
     },
+    mutedStatusUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     chatFolders: {
       type: [chatFolderSchema],
       default: [],
@@ -656,6 +658,9 @@ userSchema.methods.toPublicJSON = function toPublicJSON(viewerId) {
       storyViewers: Array.isArray(privacy.storyViewers)
         ? privacy.storyViewers.map((id) => String(id._id || id))
         : [],
+      storyExcludedViewers: Array.isArray(privacy.storyExcludedViewers)
+        ? privacy.storyExcludedViewers.map((id) => String(id._id || id))
+        : [],
       profileVisibility: privacy.profileVisibility || 'everyone',
       birthdayVisibility: privacy.birthdayVisibility || 'everyone',
       whoCanMention: privacy.whoCanMention || 'everyone',
@@ -703,6 +708,9 @@ userSchema.methods.toSelfJSON = function toSelfJSON() {
       conversationKey: m.conversationKey,
       expiresAt: m.expiresAt,
     })) : [],
+    mutedStatusUsers: Array.isArray(this.mutedStatusUsers)
+      ? this.mutedStatusUsers.map((id) => String(id._id || id))
+      : [],
     chatFolders: Array.isArray(this.chatFolders) ? this.chatFolders.map((f) => ({
       id: String(f._id),
       name: f.name,

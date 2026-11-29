@@ -117,7 +117,15 @@ app.use('/api/activity', activityRoutes);
 
     app.get('/api/cron/stories-publish', async (req, res) => {
       const provided = req.headers['x-cron-secret'] || req.query.secret;
-      if (!process.env.CRON_SECRET || provided !== process.env.CRON_SECRET) {
+      const authorization = req.headers.authorization;
+      const bearerSecret =
+        typeof authorization === 'string' && authorization.startsWith('Bearer ')
+          ? authorization.slice('Bearer '.length)
+          : null;
+      if (
+        !process.env.CRON_SECRET ||
+        (provided !== process.env.CRON_SECRET && bearerSecret !== process.env.CRON_SECRET)
+      ) {
         return res.status(401).json({ success: false, error: 'Unauthorized' });
       }
       try {

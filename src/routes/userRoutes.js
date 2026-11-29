@@ -49,11 +49,13 @@ import {
   listUsers,
   lookupContact,
   muteChat,
+  muteUserStatus,
   removeFriend,
   sendFriendRequest,
   unblockUser,
   undoClearConversation,
   unmuteChat,
+  unmuteUserStatus,
   updateLanguage,
   updateNotificationSettings,
   updatePrivacy,
@@ -94,6 +96,8 @@ router.get('/me/notification-settings', getNotificationSettings);
 router.put('/me/notification-settings', updateNotificationSettings);
 router.post('/me/mute', muteChat);
 router.post('/me/unmute', unmuteChat);
+router.post('/me/muted-statuses', muteUserStatus);
+router.delete('/me/muted-statuses/:userId', unmuteUserStatus);
 router.get('/me/chat-folders', listChatFolders);
 router.post('/me/chat-folders', createChatFolder);
 router.patch('/me/chat-folders/:folderId', updateChatFolder);
