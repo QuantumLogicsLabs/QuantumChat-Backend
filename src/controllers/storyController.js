@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import mongoose from 'mongoose';
 import path from 'path';
 import { deleteStoredObject, getStorage, isSafeImageMime, newObjectName, readStoredObject, safeImageContentType } from '../middleware/upload.js';
-import Story from '../models/Story.js';
+import Story, { ALLOWED_STORY_REACTIONS } from '../models/Story.js';
 import User from '../models/User.js';
 import { sendStoryMentionMessages } from '../services/storyMentionMessages.js';
 import { areUsersBlocked } from './userController.js';
@@ -191,6 +191,109 @@ function assertLiveOrOwner(story, viewerId) {
   return ownerId === String(viewerId);
 }
 
+const PER_STATUS_AUDIENCE_MODES = ['friends', 'friends_except', 'selected'];
+
+function parseAudienceInput(rawMode, rawUsers) {
+  if (rawMode == null || rawMode === '') return null;
+  const mode = String(rawMode).trim();
+  if (!PER_STATUS_AUDIENCE_MODES.includes(mode)) {
+    return { error: 'Invalid audience mode' };
+  }
+  let list = rawUsers;
+  if (typeof rawUsers === 'string') {
+    const trimmed = rawUsers.trim();
+    if (!trimmed) {
+      list = [];
+    } else if (trimmed.startsWith('[')) {
+      try {
+        list = JSON.parse(trimmed);
+      } catch {
+        return { error: 'Invalid audience users payload' };
+      }
+    } else {
+      list = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  if (list == null) list = [];
+  if (!Array.isArray(list)) return { error: 'Invalid audience users payload' };
+
+  const seen = new Set();
+  const users = [];
+  for (const item of list) {
+    const id = String(item?._id || item?.id || item || '').trim();
+    if (!id) continue;
+    if (!mongoose.isValidObjectId(id)) return { error: 'Invalid user id in audience' };
+    if (seen.has(id)) continue;
+    seen.add(id);
+    users.push(id);
+  }
+  return { mode, users };
+}
+
+function resolveStoryAudiencePolicy(owner, story) {
+  if (story?.audience?.mode) {
+    return {
+      mode: story.audience.mode,
+      users: (story.audience.users || []).map((id) => String(id?._id || id)),
+      isPerStatus: true,
+    };
+  }
+  const legacyMode = owner?.privacy?.story || 'everyone';
+  const users =
+    legacyMode === 'selected'
+      ? (owner?.privacy?.storyViewers || []).map((id) => String(id?._id || id))
+      : legacyMode === 'friends_except'
+        ? (owner?.privacy?.storyExcludedViewers || []).map((id) => String(id?._id || id))
+        : [];
+  return { mode: legacyMode, users, isPerStatus: false };
+}
+
+export async function emitStoryNew(io, story, ownerDoc = null) {
+  if (!io || !story) return;
+  const id = String(story._id);
+  const ownerId = String(story.user?._id || story.user);
+  const owner =
+    ownerDoc && Array.isArray(ownerDoc.friends)
+      ? ownerDoc
+      : await User.findById(ownerId).select('friends blockedUsers privacy');
+  if (!owner) return;
+
+  const { mode, users } = resolveStoryAudiencePolicy(owner, story);
+  if (mode === 'everyone') {
+    io.emit('story:new', { id });
+    return;
+  }
+
+  io.to(ownerId).emit('story:new', { id });
+  if (mode === 'nobody') return;
+
+  const friendIds = (owner.friends || []).map((fid) => String(fid?._id || fid));
+  const blockedSet = new Set((owner.blockedUsers || []).map((bid) => String(bid?._id || bid)));
+  const audienceSet = new Set(users);
+
+  let allowed = friendIds.filter((fid) => fid !== ownerId && !blockedSet.has(fid));
+  if (mode === 'friends_except') {
+    allowed = allowed.filter((fid) => !audienceSet.has(fid));
+  } else if (mode === 'selected') {
+    allowed = allowed.filter((fid) => audienceSet.has(fid));
+  }
+
+  if (story.sealed && Array.isArray(story.envelopes)) {
+    const envSet = new Set(story.envelopes.map((e) => String(e.user?._id || e.user)));
+    allowed = allowed.filter((fid) => envSet.has(fid));
+  }
+
+  if (!allowed.length) return;
+  const nonBlocking = await User.find({
+    _id: { $in: allowed },
+    blockedUsers: { $ne: owner._id },
+  }).select('_id');
+
+  for (const recipient of nonBlocking) {
+    io.to(String(recipient._id)).emit('story:new', { id });
+  }
+}
+
 async function viewerCanAccessStory(story, viewerId) {
   const ownerId = String(story.user?._id || story.user);
   if (ownerId === String(viewerId)) return true;
@@ -202,16 +305,15 @@ async function viewerCanAccessStory(story, viewerId) {
   const owner = populatedOwner || await User.findById(ownerId).select('friends privacy');
   if (!owner) return false;
 
-  const privacy = owner.privacy?.story || 'everyone';
+  const { mode, users } = resolveStoryAudiencePolicy(owner, story);
   const friends = (owner.friends || []).map((id) => String(id?._id || id));
-  const selected = (owner.privacy?.storyViewers || []).map((id) => String(id?._id || id));
-  const excluded = (owner.privacy?.storyExcludedViewers || []).map((id) => String(id?._id || id));
+  const userSet = new Set(users);
   const isFriend = friends.includes(String(viewerId));
 
-  if (privacy === 'nobody') return false;
-  if (privacy === 'friends' && !isFriend) return false;
-  if (privacy === 'friends_except' && (!isFriend || excluded.includes(String(viewerId)))) return false;
-  if (privacy === 'selected' && (!isFriend || !selected.includes(String(viewerId)))) return false;
+  if (mode === 'nobody') return false;
+  if (mode === 'friends' && !isFriend) return false;
+  if (mode === 'friends_except' && (!isFriend || userSet.has(String(viewerId)))) return false;
+  if (mode === 'selected' && (!isFriend || !userSet.has(String(viewerId)))) return false;
 
   return true;
 }
@@ -324,11 +426,19 @@ export async function listStoryAudienceKeys(req, res) {
     }
 
     const owner = req.user;
-    const privacy = owner.privacy?.story || 'everyone';
+    const perStatusAudience = parseAudienceInput(req.query.audienceMode, req.query.audienceUsers);
+    if (perStatusAudience?.error) {
+      return res.status(400).json({ success: false, error: perStatusAudience.error });
+    }
+    const privacy = perStatusAudience ? perStatusAudience.mode : (owner.privacy?.story || 'everyone');
     const blockedIds = (owner.blockedUsers || []).map((id) => String(id));
     const friendIds = (owner.friends || []).map((id) => String(id));
-    const selectedIds = (owner.privacy?.storyViewers || []).map((id) => String(id));
-    const excludedIds = (owner.privacy?.storyExcludedViewers || []).map((id) => String(id));
+    const selectedIds = perStatusAudience
+      ? perStatusAudience.users
+      : (owner.privacy?.storyViewers || []).map((id) => String(id));
+    const excludedIds = perStatusAudience
+      ? perStatusAudience.users
+      : (owner.privacy?.storyExcludedViewers || []).map((id) => String(id));
     const allowedIds =
       privacy === 'nobody'
         ? []
@@ -460,6 +570,10 @@ export async function createStory(req, res) {
       req.body.allowReplies === undefined ? true : req.body.allowReplies
     );
     const viewOnce = parseSealedFlag(req.body.viewOnce);
+    const parsedAudience = parseAudienceInput(req.body.audienceMode, req.body.audienceUsers);
+    if (parsedAudience?.error) {
+      return res.status(400).json({ success: false, error: parsedAudience.error });
+    }
     let envelopes;
     let contentIv;
     if (sealed) {
@@ -478,15 +592,19 @@ export async function createStory(req, res) {
         });
       }
 
-      const storyPrivacy = req.user.privacy?.story || 'everyone';
+      const storyPrivacy = parsedAudience ? parsedAudience.mode : (req.user.privacy?.story || 'everyone');
       if (storyPrivacy !== 'everyone') {
         const authorId = String(req.user._id);
         const friendSet = new Set((req.user.friends || []).map((id) => String(id)));
         const selectedSet = new Set(
-          (req.user.privacy?.storyViewers || []).map((id) => String(id))
+          parsedAudience
+            ? parsedAudience.users
+            : (req.user.privacy?.storyViewers || []).map((id) => String(id))
         );
         const excludedSet = new Set(
-          (req.user.privacy?.storyExcludedViewers || []).map((id) => String(id))
+          parsedAudience
+            ? parsedAudience.users
+            : (req.user.privacy?.storyExcludedViewers || []).map((id) => String(id))
         );
         const disallowed = envelopes.find((e) => {
           const viewerId = String(e.user);
@@ -558,9 +676,17 @@ export async function createStory(req, res) {
       sealed,
       allowReplies,
       viewOnce,
+      audience: parsedAudience ? { mode: parsedAudience.mode, users: parsedAudience.users } : undefined,
       contentIv,
       envelopes,
     });
+
+    if (parsedAudience) {
+      await User.updateOne(
+        { _id: req.user._id },
+        { $set: { lastStoryAudience: { mode: parsedAudience.mode, users: parsedAudience.users } } }
+      );
+    }
 
     if (story.mentions?.length) {
       await story.populate('mentions.user', 'username avatarPath');
@@ -569,7 +695,7 @@ export async function createStory(req, res) {
 
     if (status === 'published') {
       const io = req.app.get('io');
-      if (io) io.emit('story:new', { id: String(story._id) });
+      await emitStoryNew(io, story, req.user);
       await sendStoryMentionMessages(io, story);
     }
 
@@ -630,6 +756,10 @@ export async function listStories(req, res) {
         })(),
         mentions: visibleMentions(story, viewerId),
         viewed: ownerId === viewerId ? true : hasViewerViewed(story, viewerId),
+        myReaction:
+          ownerId === viewerId
+            ? null
+            : (story.reactions || []).find((r) => String(r.user?._id || r.user) === viewerId)?.emoji || null,
         user: {
           id: ownerId,
           username: story.user?.username || 'User',
@@ -706,6 +836,10 @@ export async function getStoryById(req, res) {
         ...pub,
         mentions: visibleMentions(story, viewerId),
         viewed: ownerId === viewerId ? true : hasViewerViewed(story, viewerId),
+        myReaction:
+          ownerId === viewerId
+            ? null
+            : (story.reactions || []).find((r) => String(r.user?._id || r.user) === viewerId)?.emoji || null,
         user: {
           id: ownerId,
           username: story.user?.username || 'User',
@@ -890,6 +1024,69 @@ export async function markStoryViewed(req, res) {
     res.status(500).json({ success: false, error: err.message });
   }
 }
+
+/** Records or replaces the current user's reaction on a story. */
+export async function reactToStory(req, res) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ success: false, error: 'Invalid story id' });
+    }
+    const emoji = typeof req.body?.emoji === 'string' ? req.body.emoji.trim() : '';
+    if (!ALLOWED_STORY_REACTIONS.includes(emoji)) {
+      return res.status(400).json({ success: false, error: 'Invalid reaction emoji' });
+    }
+
+    const story = await Story.findById(id);
+    if (!story || story.expiresAt <= new Date() || (story.status || 'published') !== 'published') {
+      return res.status(404).json({ success: false, error: 'Story not found or expired' });
+    }
+
+    const ownerId = String(story.user);
+    const viewerId = String(req.user._id);
+
+    if (viewerId === ownerId) {
+      return res.status(403).json({ success: false, error: 'Cannot react to your own status' });
+    }
+    if (await areUsersBlocked(req.user._id, ownerId)) {
+      return res.status(403).json({ success: false, error: 'Not allowed' });
+    }
+    if (!(await viewerCanAccessStory(story, viewerId))) {
+      return res.status(404).json({ success: false, error: 'Story not found or expired' });
+    }
+    if (
+      story.sealed &&
+      !(story.envelopes || []).some((envelope) => String(envelope.user) === viewerId)
+    ) {
+      return res.status(404).json({ success: false, error: 'Story not found or expired' });
+    }
+
+    const reactedAt = new Date();
+    await Story.updateOne(
+      { _id: story._id },
+      { $pull: { reactions: { user: req.user._id } } }
+    );
+    await Story.updateOne(
+      { _id: story._id },
+      { $push: { reactions: { user: req.user._id, emoji, reactedAt } } }
+    );
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(ownerId).emit('story:reacted', {
+        storyId: String(story._id),
+        viewerId,
+        emoji,
+        reactedAt: reactedAt.toISOString(),
+      });
+    }
+
+    res.json({ success: true, data: { emoji, reactedAt } });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
 /** Returns the viewer list for a story. Owner-only. */
 
 export async function getStoryViewers(req, res) {
@@ -925,15 +1122,26 @@ export async function getStoryViewers(req, res) {
       });
     }
 
+    const reactionMap = new Map();
+    for (const r of story.reactions || []) {
+      if (r?.user && r?.emoji) {
+        reactionMap.set(String(r.user?._id || r.user), r.emoji);
+      }
+    }
+
     const viewers = (story.views || [])
       .slice()
       .sort((a, b) => new Date(b.viewedAt) - new Date(a.viewedAt))
-      .map((v) => ({
-        id: String(v.user?._id || v.user),
-        username: v.user?.username || 'User',
-        hasAvatar: Boolean(v.user?.avatarPath),
-        viewedAt: v.viewedAt,
-      }));
+      .map((v) => {
+        const vid = String(v.user?._id || v.user);
+        return {
+          id: vid,
+          username: v.user?.username || 'User',
+          hasAvatar: Boolean(v.user?.avatarPath),
+          viewedAt: v.viewedAt,
+          reaction: reactionMap.get(vid) || null,
+        };
+      });
 
     res.json({
       success: true,

@@ -6,6 +6,7 @@ const MIN_TTL_MS = 15 * 60 * 1000; // 15 minutes minimum
 const MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days maximum
 const DRAFT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000; // keep drafts 30 days
 const HEX_64 = /^[0-9a-f]{64}$/i;
+export const ALLOWED_STORY_REACTIONS = ['😍', '😂', '😮', '😥', '🙏', '👏', '🎉', '💯'];
 
 const storyEnvelopeSchema = new mongoose.Schema(
   {
@@ -85,6 +86,24 @@ const storySchema = new mongoose.Schema(
     /** View-once: story becomes permanently unavailable to a viewer after they open it once. */
     viewOnce: { type: Boolean, default: false },
     mentions: { type: [storyMentionSchema], default: undefined },
+    audience: {
+      mode: {
+        type: String,
+        enum: ['friends', 'friends_except', 'selected', 'everyone', 'nobody'],
+        default: undefined,
+      },
+      users: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    },
+    reactions: {
+      type: [
+        {
+          user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+          emoji: { type: String, enum: ALLOWED_STORY_REACTIONS, required: true },
+          reactedAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
     views: {
       type: [
         {

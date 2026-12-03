@@ -1,4 +1,5 @@
 import Story from '../models/Story.js';
+import { emitStoryNew } from '../controllers/storyController.js';
 import { sendStoryMentionMessages } from '../services/storyMentionMessages.js';
 
 /**
@@ -39,7 +40,7 @@ export async function publishDueStories(io) {
     published += 1;
 
     if (io) {
-      io.emit('story:new', { id: String(claimed._id) });
+      await emitStoryNew(io, claimed);
     }
 
     await sendStoryMentionMessages(io, story);

@@ -11,6 +11,7 @@ import {
   listStoryAudienceKeys,
   markStoryViewed,
   publishStory,
+  reactToStory,
   updateStory,
   reshareStory,
 } from '../controllers/storyController.js';
@@ -33,6 +34,7 @@ router.post('/:id/publish', publishStory);
 router.post('/:id/reshare', reshareStory);
 router.get('/:id/media', getStoryMedia);
 router.post('/:id/view', markStoryViewed);
+router.post('/:id/react', reactToStory);
 router.get('/:id/viewers', getStoryViewers);
 router.delete('/:id', deleteStory);
 
