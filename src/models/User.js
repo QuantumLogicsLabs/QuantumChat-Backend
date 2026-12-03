@@ -375,6 +375,14 @@ const userSchema = new mongoose.Schema(
       default: [],
     },
     mutedStatusUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    lastStoryAudience: {
+      mode: {
+        type: String,
+        enum: ['friends', 'friends_except', 'selected'],
+        default: 'friends',
+      },
+      users: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    },
     chatFolders: {
       type: [chatFolderSchema],
       default: [],
@@ -711,6 +719,14 @@ userSchema.methods.toSelfJSON = function toSelfJSON() {
     mutedStatusUsers: Array.isArray(this.mutedStatusUsers)
       ? this.mutedStatusUsers.map((id) => String(id._id || id))
       : [],
+    lastStoryAudience: {
+      mode: ['friends', 'friends_except', 'selected'].includes(this.lastStoryAudience?.mode)
+        ? this.lastStoryAudience.mode
+        : 'friends',
+      users: Array.isArray(this.lastStoryAudience?.users)
+        ? this.lastStoryAudience.users.map((id) => String(id._id || id))
+        : [],
+    },
     chatFolders: Array.isArray(this.chatFolders) ? this.chatFolders.map((f) => ({
       id: String(f._id),
       name: f.name,

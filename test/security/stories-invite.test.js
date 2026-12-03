@@ -314,3 +314,139 @@ test('[STATUS] mute and unmute status user endpoints update mutedStatusUsers', a
   assert.equal(unmuteRes.status, 200);
   assert.equal(unmuteRes.body.data.mutedStatusUsers.includes(bob.user.id), false);
 });
+
+test('[STATUS] reactions validate 8 emojis, replace existing, appear in owner viewers list, and block non-owners', async () => {
+  await User.findByIdAndUpdate(alice.user.id, {
+    $addToSet: { friends: bob.user.id },
+    'privacy.story': 'friends',
+  });
+  await User.findByIdAndUpdate(bob.user.id, {
+    $addToSet: { friends: alice.user.id },
+  });
+
+  const stored = await getStorage().put(Buffer.from('cipher-react'), 'stories/react-test.enc', 'application/octet-stream', alice.user.id);
+  const story = await Story.create({
+    user: alice.user.id,
+    mediaType: 'image',
+    filename: 'react-test.enc',
+    mimetype: 'image/png',
+    size: 12,
+    storagePath: stored.key,
+    storageProvider: stored.provider,
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    sealed: true,
+    audience: { mode: 'friends', users: [] },
+    contentIv: 'test-iv',
+    envelopes: [
+      {
+        user: alice.user.id,
+        ciphertext: 'a',
+        nonce: 'b',
+        ephemeralPublicKey: '1'.repeat(64),
+        targetPublicKey: alice.user.publicKeys[0].toLowerCase(),
+      },
+      {
+        user: bob.user.id,
+        ciphertext: 'a',
+        nonce: 'b',
+        ephemeralPublicKey: '2'.repeat(64),
+        targetPublicKey: bob.user.publicKeys[0].toLowerCase(),
+      },
+    ],
+  });
+
+  // Owner cannot react to own status
+  const selfReact = await fetchJson(`${ctx.base}/stories/${story.id}/react`, {
+    method: 'POST',
+    headers: authHeaders(alice.token),
+    body: JSON.stringify({ emoji: '😍' }),
+  });
+  assert.equal(selfReact.status, 403);
+
+  // Invalid emoji rejected
+  const badEmoji = await fetchJson(`${ctx.base}/stories/${story.id}/react`, {
+    method: 'POST',
+    headers: authHeaders(bob.token),
+    body: JSON.stringify({ emoji: '💩' }),
+  });
+  assert.equal(badEmoji.status, 400);
+
+  // Bob views and reacts, then replaces reaction
+  await fetchJson(`${ctx.base}/stories/${story.id}/view`, {
+    method: 'POST',
+    headers: authHeaders(bob.token),
+  });
+  const firstReact = await fetchJson(`${ctx.base}/stories/${story.id}/react`, {
+    method: 'POST',
+    headers: authHeaders(bob.token),
+    body: JSON.stringify({ emoji: '😍' }),
+  });
+  assert.equal(firstReact.status, 200);
+  assert.equal(firstReact.body.data.emoji, '😍');
+
+  const secondReact = await fetchJson(`${ctx.base}/stories/${story.id}/react`, {
+    method: 'POST',
+    headers: authHeaders(bob.token),
+    body: JSON.stringify({ emoji: '💯' }),
+  });
+  assert.equal(secondReact.status, 200);
+  assert.equal(secondReact.body.data.emoji, '💯');
+
+  // Non-owner gets 403 on viewers list
+  const nonOwnerViewers = await fetchJson(`${ctx.base}/stories/${story.id}/viewers`, {
+    headers: authHeaders(bob.token),
+  });
+  assert.equal(nonOwnerViewers.status, 403);
+
+  // Owner sees Bob's single replaced reaction in viewers list
+  const ownerViewers = await fetchJson(`${ctx.base}/stories/${story.id}/viewers`, {
+    headers: authHeaders(alice.token),
+  });
+  assert.equal(ownerViewers.status, 200);
+  assert.equal(ownerViewers.body.data.viewers.length, 1);
+  assert.equal(ownerViewers.body.data.viewers[0].reaction, '💯');
+});
+
+test('[STATUS] per-status audience friends_except excludes user on list, getById, and react', async () => {
+  const stored = await getStorage().put(Buffer.from('cipher-aud'), 'stories/aud-test.enc', 'application/octet-stream', alice.user.id);
+  const story = await Story.create({
+    user: alice.user.id,
+    mediaType: 'image',
+    filename: 'aud-test.enc',
+    mimetype: 'image/png',
+    size: 10,
+    storagePath: stored.key,
+    storageProvider: stored.provider,
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    sealed: true,
+    audience: { mode: 'friends_except', users: [bob.user.id] },
+    contentIv: 'test-iv',
+    envelopes: [
+      {
+        user: alice.user.id,
+        ciphertext: 'a',
+        nonce: 'b',
+        ephemeralPublicKey: '1'.repeat(64),
+        targetPublicKey: alice.user.publicKeys[0].toLowerCase(),
+      },
+    ],
+  });
+
+  const listRes = await fetchJson(`${ctx.base}/stories`, {
+    headers: authHeaders(bob.token),
+  });
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.body.data.some((s) => String(s.id) === String(story.id)), false);
+
+  const getRes = await fetchJson(`${ctx.base}/stories/${story.id}`, {
+    headers: authHeaders(bob.token),
+  });
+  assert.equal(getRes.status, 404);
+
+  const reactRes = await fetchJson(`${ctx.base}/stories/${story.id}/react`, {
+    method: 'POST',
+    headers: authHeaders(bob.token),
+    body: JSON.stringify({ emoji: '🎉' }),
+  });
+  assert.equal(reactRes.status, 404);
+});
