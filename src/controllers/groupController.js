@@ -4,12 +4,14 @@ import { getStorage, newObjectName, safeImageContentType } from '../middleware/u
 import Group from '../models/Group.js';
 import GroupJoinRequest from '../models/GroupJoinRequest.js';
 import Message from '../models/Message.js';
+import Story from '../models/Story.js';
 import User from '../models/User.js';
 import { incrementCiphertextsRelayed } from '../services/blindnessStats.js';
 import { createNotification } from '../services/notificationService.js';
 import { notifyUser } from '../services/pushService.js';
 import { isConversationLocked } from '../utils/chatLock.js';
 import { notExpiredFilter, resolveExpiresAt } from '../utils/messageExpiry.js';
+import { viewerCanAccessStory, storyHasViewerEnvelope } from '../services/storyAccess.js';
 import { sealForPublicKey } from '../utils/sealedBox.js';
 import { toObjectId } from '../utils/toObjectId.js';
 
@@ -1207,6 +1209,7 @@ export async function sendGroupMessage(req, res) {
       expiresInSeconds,
       forwardPolicy: forwardPolicyRaw,
       viewOnce: viewOnceRaw,
+      storyRef: storyRefRaw,
     } = req.body;
     const cleanGroupId = typeof groupId === 'string' && mongoose.isValidObjectId(groupId) ? groupId : null;
     if (!cleanGroupId) {
@@ -1237,11 +1240,48 @@ export async function sendGroupMessage(req, res) {
     }
 
     const isPublic = group.visibility === 'public';
-    const messageKind = ['text', 'announcement', 'poll', 'event', 'file', 'ai_note'].includes(kind)
+    const messageKind = ['text', 'announcement', 'poll', 'event', 'file', 'ai_note', 'shared_story'].includes(kind)
       ? kind
       : 'text';
     if (messageKind === 'announcement' && !group.isAdmin(req.user._id)) {
       return res.status(403).json({ success: false, error: 'Only admins can post announcements' });
+    }
+
+    let sharedStory = null;
+    if (messageKind === 'shared_story') {
+      if (!mongoose.isValidObjectId(storyRefRaw) || attachmentId || replyTo) {
+        return res.status(400).json({ success: false, error: 'A valid story reference is required' });
+      }
+      sharedStory = await Story.findById(storyRefRaw).select('user mediaType status expiresAt sealed envelopes viewOnce audience');
+      if (
+        !sharedStory ||
+        String(sharedStory.user) !== String(req.user._id) ||
+        sharedStory.status !== 'published' ||
+        sharedStory.expiresAt <= new Date() ||
+        sharedStory.viewOnce
+      ) {
+        return res.status(403).json({ success: false, error: 'This story cannot be shared' });
+      }
+      const owner = await User.findById(req.user._id).select('username friends privacy blockedUsers');
+      const memberIds = [...group.members].map(String).filter((id) => id !== String(req.user._id));
+      const recipients = await User.find({ _id: { $in: memberIds } }).select('blockedUsers');
+      const recipientById = new Map(recipients.map((recipient) => [String(recipient._id), recipient]));
+      for (const memberId of memberIds) {
+        const recipient = recipientById.get(memberId);
+        const ownerBlocksRecipient = (owner?.blockedUsers || []).some((id) => String(id) === memberId);
+        const recipientBlocksOwner = (recipient?.blockedUsers || []).some((id) => String(id) === String(req.user._id));
+        if (
+          !recipient ||
+          ownerBlocksRecipient ||
+          recipientBlocksOwner ||
+          !(await viewerCanAccessStory(sharedStory, memberId, owner)) ||
+          !storyHasViewerEnvelope(sharedStory, memberId)
+        ) {
+          return res.status(403).json({ success: false, error: 'Not every group member can view this story' });
+        }
+      }
+    } else if (storyRefRaw) {
+      return res.status(400).json({ success: false, error: 'Story references require a shared-story message' });
     }
 
     const expiresAt = resolveExpiresAt(expiresInSeconds);
@@ -1269,7 +1309,8 @@ export async function sendGroupMessage(req, res) {
     let normalized;
     let content;
 
-    if (isPublic) {
+    const mustSeal = !isPublic || messageKind === 'shared_story';
+    if (!mustSeal) {
       if (typeof contentRaw !== 'string' || !contentRaw.trim()) {
         return res.status(400).json({
           success: false,
@@ -1398,11 +1439,17 @@ export async function sendGroupMessage(req, res) {
       from: req.user._id,
       clientMessageId: clientMessageId || undefined,
       group: group._id,
-      ...(isPublic ? { content } : { envelopes: normalized }),
+      ...(mustSeal ? { envelopes: normalized } : { content }),
       attachment: attachmentId || undefined,
       mediaCategory,
       replyTo: replyToId,
       kind: messageKind,
+      ...(sharedStory
+        ? {
+            storyRef: sharedStory._id,
+            storyPreview: { ownerName: req.user.username || 'A friend', mediaType: sharedStory.mediaType },
+          }
+        : {}),
       mentionedUserIds: mentions,
       pollVotes: messageKind === 'poll' ? [] : undefined,
       expiresAt: expiresAt || undefined,
@@ -1445,7 +1492,9 @@ export async function sendGroupMessage(req, res) {
         title: isMention ? `${req.user.username} mentioned you` : 'QuantumChat',
         body: isMention
           ? `You were mentioned in ${group.name}`
-          : isPublic
+          : messageKind === 'shared_story'
+            ? `${req.user.username || 'Someone'} shared a story in ${group.name}`
+            : isPublic
             ? 'New public group message'
             : 'New group message',
         kind: 'group',
@@ -1456,7 +1505,7 @@ export async function sendGroupMessage(req, res) {
       }).catch(() => {});
     }
 
-    if (!isPublic) incrementCiphertextsRelayed();
+    if (!isPublic || messageKind === 'shared_story') incrementCiphertextsRelayed();
     res.status(201).json({ success: true, data: payload });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
