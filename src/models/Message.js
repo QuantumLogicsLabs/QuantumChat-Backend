@@ -103,12 +103,16 @@ const messageSchema = new mongoose.Schema(
     listenedBy: { type: [deliveryReceiptSchema], default: undefined },
     kind: {
       type: String,
-      enum: ['text', 'announcement', 'poll', 'event', 'file', 'ai', 'ai_note', 'system', 'story_mention'],
+      enum: ['text', 'announcement', 'poll', 'event', 'file', 'ai', 'ai_note', 'system', 'story_mention', 'shared_story'],
       default: 'text',
     },
     // Set only when kind === 'story_mention' — lets the client render a
     // "View Story" link/preview. Just an id reference, never sensitive.
     storyRef: { type: mongoose.Schema.Types.ObjectId, ref: 'Story', default: undefined },
+    storyPreview: {
+      ownerName: { type: String, maxlength: 80 },
+      mediaType: { type: String, enum: ['image', 'video', 'audio', 'text'] },
+    },
     // Attachment category snapshot at send time — lets "Clear chat" filter by
     // photo/video/voice/document without joining Attachment on every read.
     // Absent (undefined) for messages with no attachment (plain text).

@@ -4,6 +4,7 @@ import { getStorage } from '../middleware/upload.js';
 import Attachment from '../models/Attachment.js';
 import Group from '../models/Group.js';
 import Message from '../models/Message.js';
+import Story from '../models/Story.js';
 import User from '../models/User.js';
 import { incrementCiphertextsRelayed } from '../services/blindnessStats.js';
 import { clearMessageNotifications, createNotification, isUserOnline, upsertMessageNotification } from '../services/notificationService.js';
@@ -11,6 +12,7 @@ import { notifyUser } from '../services/pushService.js';
 import { isConversationLocked } from '../utils/chatLock.js';
 import { conversationKey, parseConversationKey } from '../utils/conversationKey.js';
 import { notExpiredFilter, resolveExpiresAt } from '../utils/messageExpiry.js';
+import { viewerCanAccessStory, storyHasViewerEnvelope } from '../services/storyAccess.js';
 import { sealForPublicKey } from '../utils/sealedBox.js';
 import { toObjectId } from '../utils/toObjectId.js';
 import {
@@ -751,6 +753,7 @@ export async function sendMessage(req, res) {
       durationSeconds,
       forwardPolicy: forwardPolicyRaw,
       viewOnce: viewOnceRaw,
+      storyRef: storyRefRaw,
       timeCapsule: timeCapsuleRaw,
       unlocksAt: unlocksAtRaw,
     } = req.body;
@@ -801,6 +804,32 @@ export async function sendMessage(req, res) {
       }
     }
         await assertCanDirectMessageWithDoc(req.user._id, recipient);
+
+        let sharedStory = null;
+        if (kind === 'shared_story') {
+          if (!mongoose.isValidObjectId(storyRefRaw) || attachmentId || replyTo) {
+            return res.status(400).json({ success: false, error: 'A valid story reference is required' });
+          }
+          sharedStory = await Story.findById(storyRefRaw).select('user mediaType status expiresAt sealed envelopes viewOnce audience');
+          if (
+            !sharedStory ||
+            String(sharedStory.user) !== String(req.user._id) ||
+            sharedStory.status !== 'published' ||
+            sharedStory.expiresAt <= new Date() ||
+            sharedStory.viewOnce
+          ) {
+            return res.status(403).json({ success: false, error: 'This story cannot be shared' });
+          }
+          const owner = await User.findById(req.user._id).select('username friends privacy blockedUsers');
+          if (
+            !(await viewerCanAccessStory(sharedStory, toOid, owner)) ||
+            !storyHasViewerEnvelope(sharedStory, toOid)
+          ) {
+            return res.status(403).json({ success: false, error: 'This recipient cannot view the story' });
+          }
+        } else if (storyRefRaw) {
+          return res.status(400).json({ success: false, error: 'Story references require a shared-story message' });
+        }
 
     const keyList = (keys) => (keys || []).map((k) => String(k).toLowerCase());
     const recipientKeys = keyList(recipient.publicKeys);
@@ -877,7 +906,13 @@ export async function sendMessage(req, res) {
       waveform: Array.isArray(waveform) && waveform.length ? waveform.slice(0, 64) : undefined,
       durationSeconds: Number.isFinite(Number(durationSeconds)) && Number(durationSeconds) > 0 ? Number(durationSeconds) : undefined,
       replyTo: replyToId,
-      kind: kind === 'ai_note' ? 'ai_note' : 'text',
+      kind: kind === 'shared_story' ? 'shared_story' : kind === 'ai_note' ? 'ai_note' : 'text',
+      ...(sharedStory
+        ? {
+            storyRef: sharedStory._id,
+            storyPreview: { ownerName: req.user.username || 'A friend', mediaType: sharedStory.mediaType },
+          }
+        : {}),
       expiresAt: expiresAt || undefined,
       timeCapsule: isCapsule || undefined,
       unlocksAt: isCapsule ? unlocksAt : undefined,
@@ -920,7 +955,7 @@ export async function sendMessage(req, res) {
     if (!isSelfChat && !isCapsule) {
       notifyUser(toOid, {
         title: 'QuantumChat',
-        body: 'New message',
+        body: kind === 'shared_story' ? `${req.user.username || 'Someone'} shared a story with you` : 'New message',
         kind: 'dm',
         conversationKey: conversationKey({ from: req.user._id, to: toOid }),
         url: `/chat/${req.user._id}`,
