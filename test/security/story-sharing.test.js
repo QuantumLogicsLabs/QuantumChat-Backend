@@ -70,6 +70,35 @@ test('[PRIVACY] shared-story DM requires the recipient to be in the story audien
   assert.ok(await Story.exists({ _id: story.id }));
 });
 
+test('[VALIDATION] story references reject MongoDB query operators before database lookup', async () => {
+  const { status: dmStatus } = await fetchJson(`${ctx.base}/messages`, {
+    method: 'POST',
+    headers: authHeaders(alice.token),
+    body: JSON.stringify({
+      to: bob.user.id,
+      kind: 'shared_story',
+      storyRef: { $ne: null },
+      forRecipient: envelope(25, bob.keySet[0].publicKey),
+      forSender: envelope(27, alice.keySet[0].publicKey),
+    }),
+  });
+  assert.equal(dmStatus, 400);
+
+  const { status: groupStatus } = await fetchJson(`${ctx.base}/groups/${group.id}/messages`, {
+    method: 'POST',
+    headers: authHeaders(alice.token),
+    body: JSON.stringify({
+      kind: 'shared_story',
+      storyRef: { $ne: null },
+      envelopes: [
+        { user: alice.user.id, ...envelope(29, alice.keySet[0].publicKey) },
+        { user: bob.user.id, ...envelope(31, bob.keySet[0].publicKey) },
+      ],
+    }),
+  });
+  assert.equal(groupStatus, 400);
+});
+
 test('[PRIVACY] shared-story DM stores a reference and accepts an authorized recipient', async () => {
   const story = await createStory([bob.user.id]);
   const { status, body } = await fetchJson(`${ctx.base}/messages`, {

@@ -201,22 +201,21 @@ messageSchema.index({ 'aiMetadata.requestId': 1 }, { unique: true, sparse: true 
 messageSchema.index({ expiresAt: 1 }, { sparse: true });
 messageSchema.index({ timeCapsule: 1, unlocksAt: 1, capsuleDeliveredAt: 1 }, { sparse: true });
 
-messageSchema.pre('validate', function ensureCapsuleShape(next) {
-  if (!this.timeCapsule) return next();
+messageSchema.pre('validate', function ensureCapsuleShape() {
+  if (!this.timeCapsule) return;
   if (this.group) {
-    return next(new Error('Time capsule messages are only supported for direct messages right now'));
+    throw new Error('Time capsule messages are only supported for direct messages right now');
   }
   const unlocksAt = this.unlocksAt ? new Date(this.unlocksAt) : null;
   if (!unlocksAt || Number.isNaN(unlocksAt.getTime())) {
-    return next(new Error('Time capsule messages require a valid unlocksAt date'));
+    throw new Error('Time capsule messages require a valid unlocksAt date');
   }
   if (unlocksAt.getTime() <= Date.now()) {
-    return next(new Error('unlocksAt must be in the future'));
+    throw new Error('unlocksAt must be in the future');
   }
-  next();
 });
 
-messageSchema.pre('validate', function ensureShape(next) {
+messageSchema.pre('validate', function ensureShape() {
   const isGroup = Boolean(this.group);
   if (isGroup) {
     const hasContent = typeof this.content === 'string' && this.content.trim().length > 0;
@@ -229,22 +228,19 @@ messageSchema.pre('validate', function ensureShape(next) {
       // Private encrypted path
       this.content = undefined;
     } else {
-      return next(
-        new Error('Group messages require envelopes (private) or non-empty content (public)')
-      );
+      throw new Error('Group messages require envelopes (private) or non-empty content (public)');
     }
     this.to = undefined;
     this.forRecipient = undefined;
     this.forSender = undefined;
   } else {
     if (!this.to || !this.forRecipient || !this.forSender) {
-      return next(new Error('DM messages require to, forRecipient and forSender'));
+      throw new Error('DM messages require to, forRecipient and forSender');
     }
     this.group = undefined;
     this.envelopes = undefined;
     this.content = undefined;
   }
-  next();
 });
 
 export default mongoose.model('Message', messageSchema, 'messages');

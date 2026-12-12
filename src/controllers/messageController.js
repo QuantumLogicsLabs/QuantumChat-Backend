@@ -807,10 +807,14 @@ export async function sendMessage(req, res) {
 
         let sharedStory = null;
         if (kind === 'shared_story') {
-          if (!mongoose.isValidObjectId(storyRefRaw) || attachmentId || replyTo) {
+          const storyRefId =
+            typeof storyRefRaw === 'string' && /^[\da-f]{24}$/i.test(storyRefRaw)
+              ? new mongoose.Types.ObjectId(storyRefRaw)
+              : null;
+          if (!storyRefId || attachmentId || replyTo) {
             return res.status(400).json({ success: false, error: 'A valid story reference is required' });
           }
-          sharedStory = await Story.findById(storyRefRaw).select('user mediaType status expiresAt sealed envelopes viewOnce audience');
+          sharedStory = await Story.findById(storyRefId).select('user mediaType status expiresAt sealed envelopes viewOnce audience');
           if (
             !sharedStory ||
             String(sharedStory.user) !== String(req.user._id) ||

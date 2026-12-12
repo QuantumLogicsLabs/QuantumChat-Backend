@@ -37,20 +37,19 @@ const attachmentSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-attachmentSchema.pre('validate', function ensureShape(next) {
+attachmentSchema.pre('validate', function ensureShape() {
   if (this.group) {
     this.encryption = 'secretbox';
     this.recipient = undefined;
-    return next();
+    return;
   }
   if (!this.recipient) {
-    return next(new Error('DM attachments require a recipient'));
+    throw new Error('DM attachments require a recipient');
   }
   if (!this.nonce || !this.ephemeralPublicKey || !this.targetPublicKey) {
-    return next(new Error('DM attachments require sealed-box metadata'));
+    throw new Error('DM attachments require sealed-box metadata');
   }
   this.encryption = 'sealed';
-  next();
 });
 
 attachmentSchema.index(

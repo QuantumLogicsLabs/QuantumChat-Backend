@@ -18,13 +18,12 @@ const chatThemeSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-chatThemeSchema.pre('validate', function enforceExactlyOneScope(next) {
+chatThemeSchema.pre('validate', function enforceExactlyOneScope() {
   const hasPeer = Boolean(this.peer);
   const hasGroup = Boolean(this.group);
   if (hasPeer === hasGroup) {
-    return next(new Error('ChatTheme requires exactly one of peer or group'));
+    throw new Error('ChatTheme requires exactly one of peer or group');
   }
-  next();
 });
 
 // One theme doc per (owner, peer) and, separately, per (owner, group).
