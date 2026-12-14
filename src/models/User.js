@@ -492,25 +492,21 @@ friends: [
 // 'selected'. Mongoose validates the whole document on save, so an account
 // still carrying the old value failed *every* save (chat folders, mute, ...).
 // Upgrade it in place before validation runs.
-userSchema.pre('validate', function upgradeLegacyNotificationSettings(next) {
+userSchema.pre('validate', function upgradeLegacyNotificationSettings() {
   const ns = this.notificationSettings;
   if (ns && ns.statusNotifications === 'favorites_only') {
     ns.statusNotifications = 'selected';
   }
-  next();
 });
 
-userSchema.pre('save', function generateReferralCode(next) {
+userSchema.pre('save', function generateReferralCode() {
   if (!this.referralCode) {
     this.referralCode = crypto.randomBytes(4).toString('hex');
   }
-  next();
 });
-userSchema.pre('save', async function hashPassword(next) {
-  if (!this.isModified('password')) return next();
-  if (!this.password) return next();
+userSchema.pre('save', async function hashPassword() {
+  if (!this.isModified('password') || !this.password) return;
   this.password = await bcrypt.hash(this.password, 10);
-  next();
 });
 
 userSchema.methods.comparePassword = function comparePassword(candidate) {

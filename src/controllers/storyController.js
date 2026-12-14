@@ -4,6 +4,7 @@ import path from 'path';
 import { deleteStoredObject, getStorage, isSafeImageMime, newObjectName, readStoredObject, safeImageContentType } from '../middleware/upload.js';
 import Story, { ALLOWED_STORY_REACTIONS } from '../models/Story.js';
 import User from '../models/User.js';
+import { resolveStoryAudiencePolicy, viewerCanAccessStory } from '../services/storyAccess.js';
 import { sendStoryMentionMessages } from '../services/storyMentionMessages.js';
 import { areUsersBlocked } from './userController.js';
 
@@ -230,24 +231,6 @@ function parseAudienceInput(rawMode, rawUsers) {
   return { mode, users };
 }
 
-function resolveStoryAudiencePolicy(owner, story) {
-  if (story?.audience?.mode) {
-    return {
-      mode: story.audience.mode,
-      users: (story.audience.users || []).map((id) => String(id?._id || id)),
-      isPerStatus: true,
-    };
-  }
-  const legacyMode = owner?.privacy?.story || 'everyone';
-  const users =
-    legacyMode === 'selected'
-      ? (owner?.privacy?.storyViewers || []).map((id) => String(id?._id || id))
-      : legacyMode === 'friends_except'
-        ? (owner?.privacy?.storyExcludedViewers || []).map((id) => String(id?._id || id))
-        : [];
-  return { mode: legacyMode, users, isPerStatus: false };
-}
-
 export async function emitStoryNew(io, story, ownerDoc = null) {
   if (!io || !story) return;
   const id = String(story._id);
@@ -292,30 +275,6 @@ export async function emitStoryNew(io, story, ownerDoc = null) {
   for (const recipient of nonBlocking) {
     io.to(String(recipient._id)).emit('story:new', { id });
   }
-}
-
-async function viewerCanAccessStory(story, viewerId) {
-  const ownerId = String(story.user?._id || story.user);
-  if (ownerId === String(viewerId)) return true;
-
-  const populatedOwner =
-    story.user && typeof story.user === 'object' && story.user.privacy
-      ? story.user
-      : null;
-  const owner = populatedOwner || await User.findById(ownerId).select('friends privacy');
-  if (!owner) return false;
-
-  const { mode, users } = resolveStoryAudiencePolicy(owner, story);
-  const friends = (owner.friends || []).map((id) => String(id?._id || id));
-  const userSet = new Set(users);
-  const isFriend = friends.includes(String(viewerId));
-
-  if (mode === 'nobody') return false;
-  if (mode === 'friends' && !isFriend) return false;
-  if (mode === 'friends_except' && (!isFriend || userSet.has(String(viewerId)))) return false;
-  if (mode === 'selected' && (!isFriend || !userSet.has(String(viewerId)))) return false;
-
-  return true;
 }
 
 async function recordStoryView(req, story) {
