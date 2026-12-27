@@ -39,7 +39,14 @@ async function authorizeChatCanvas(userId, conversationType, conversationId) {
   if (conversationType === 'group') {
     const group = await Group.findById(conversationId).select('members');
     if (!group?.isMember(userId)) return null;
-    return { key: `group:${String(group._id)}`, room: `draw-together:group:${String(group._id)}` };
+    const groupId = String(group._id);
+    return {
+      key: `group:${groupId}`,
+      room: `draw-together:group:${groupId}`,
+      conversationType,
+      conversationId: groupId,
+      memberIds: group.members.map(String),
+    };
   }
 
   const peerId = String(conversationId);
@@ -72,7 +79,42 @@ async function authorizeChatCanvas(userId, conversationType, conversationId) {
     return null;
   }
   const pair = [String(userId), peerId].sort().join(':');
-  return { key: `dm:${pair}`, room: `draw-together:dm:${pair}` };
+  return {
+    key: `dm:${pair}`,
+    room: `draw-together:dm:${pair}`,
+    conversationType,
+    conversationId: peerId,
+    memberIds: [String(userId), peerId],
+  };
+}
+
+function emitCanvasActivity(io, session, update, memberIds = session.memberIds) {
+  for (const recipientId of memberIds || []) {
+    const conversationId =
+      session.conversationType === 'group'
+        ? session.conversationId
+        : session.memberIds.find((id) => id !== String(recipientId)) || String(recipientId);
+    io.to(String(recipientId)).emit('canvas:chat:activity', {
+      conversationType: session.conversationType,
+      conversationId,
+      ...update,
+    });
+  }
+}
+
+function emitCanvasActivityState(io, session, memberIds = session.memberIds) {
+  const participants = canvasParticipants(session);
+  emitCanvasActivity(
+    io,
+    session,
+    {
+      kind: 'state',
+      active: participants.length > 0,
+      participants,
+      ...(participants.length ? { strokes: session.strokes } : {}),
+    },
+    memberIds
+  );
 }
 
 function canvasParticipants(session) {
@@ -86,7 +128,13 @@ function canvasParticipants(session) {
 }
 
 function emitCanvasParticipants(io, session) {
-  io.to(session.room).emit('canvas:chat:participants', canvasParticipants(session));
+  const participants = canvasParticipants(session);
+  io.to(session.room).emit('canvas:chat:participants', participants);
+  emitCanvasActivity(io, session, {
+    kind: 'participants',
+    active: participants.length > 0,
+    participants,
+  });
 }
 
 function pruneInactiveCanvasSessions() {
@@ -101,14 +149,17 @@ function pruneInactiveCanvasSessions() {
 const canvasSessionCleanup = setInterval(pruneInactiveCanvasSessions, 60_000);
 canvasSessionCleanup.unref?.();
 
-function getCanvasSession(key, room) {
+function getCanvasSession(access) {
   const now = Date.now();
   pruneInactiveCanvasSessions();
-  let session = chatCanvasSessions.get(key);
+  let session = chatCanvasSessions.get(access.key);
   if (!session) {
     session = {
-      key,
-      room,
+      key: access.key,
+      room: access.room,
+      conversationType: access.conversationType,
+      conversationId: access.conversationId,
+      memberIds: access.memberIds,
       strokes: [],
       active: new Map(),
       participants: new Map(),
@@ -119,8 +170,9 @@ function getCanvasSession(key, room) {
       pointCount: 0,
       lastActive: now,
     };
-    chatCanvasSessions.set(key, session);
+    chatCanvasSessions.set(access.key, session);
   }
+  session.memberIds = access.memberIds;
   session.lastActive = now;
   return session;
 }
@@ -137,7 +189,9 @@ function finishCanvasStroke(io, session, strokeId) {
     session.strokes = session.strokes.filter((stroke) => stroke.id !== strokeId);
   }
   const event = { strokeId, userId: active.userId, operationId: ++session.sequence };
-  io.to(session.room).emit('canvas:chat:stroke:end', { ...event, senderSocketId: active.socketId });
+  const data = { ...event, senderSocketId: active.socketId };
+  io.to(session.room).emit('canvas:chat:stroke:end', data);
+  emitCanvasActivity(io, session, { kind: 'operation', operation: 'stroke:end', data });
   emitCanvasParticipants(io, session);
   return event;
 }
@@ -157,6 +211,7 @@ function leaveCanvasSession(io, socket) {
   session.lastActive = Date.now();
   socket.leave(session.room);
   emitCanvasParticipants(io, session);
+  if (!session.participants.size) emitCanvasActivityState(io, session);
 }
 
 export function revokeGroupCanvasAccess(io, groupId, userIds) {
@@ -164,6 +219,16 @@ export function revokeGroupCanvasAccess(io, groupId, userIds) {
   const removedIds = new Set((userIds || []).map(String));
   const session = chatCanvasSessions.get(`group:${String(groupId)}`);
   if (!session) return;
+  session.memberIds = session.memberIds.filter((memberId) => !removedIds.has(memberId));
+  for (const removedId of removedIds) {
+    io.to(removedId).emit('canvas:chat:activity', {
+      conversationType: 'group',
+      conversationId: String(groupId),
+      kind: 'state',
+      active: false,
+      participants: [],
+    });
+  }
   for (const [socketId, userId] of session.participants) {
     if (!removedIds.has(userId)) continue;
     const socket = io.sockets.sockets.get(socketId);
@@ -171,6 +236,14 @@ export function revokeGroupCanvasAccess(io, groupId, userIds) {
     socket.emit('canvas:chat:revoked', { groupId: String(groupId) });
     leaveCanvasSession(io, socket);
   }
+}
+
+export function refreshGroupCanvasMembers(io, groupId, memberIds) {
+  if (!io || !validCanvasId(String(groupId))) return;
+  const session = chatCanvasSessions.get(`group:${String(groupId)}`);
+  if (!session) return;
+  session.memberIds = (memberIds || []).map(String);
+  if (session.participants.size) emitCanvasActivityState(io, session);
 }
 
 function validCanvasPoint(point) {
@@ -405,7 +478,8 @@ export function attachSocket(io) {
           return;
         }
         if (socket.data.chatCanvasKey !== access.key) leaveCanvasSession(io, socket);
-        const session = getCanvasSession(access.key, access.room);
+        const session = getCanvasSession(access);
+        const wasActive = session.participants.size > 0;
         if (!session.participants.has(socket.id)) {
           socket.join(session.room);
           session.participants.set(socket.id, userId);
@@ -415,6 +489,7 @@ export function attachSocket(io) {
         session.lastActive = Date.now();
         socket.data.chatCanvasKey = access.key;
         emitCanvasParticipants(io, session);
+        if (!wasActive) emitCanvasActivityState(io, session);
         acknowledge?.({
           ok: true,
           strokes: session.strokes,
@@ -425,6 +500,35 @@ export function attachSocket(io) {
       })().catch((error) => {
         console.error('Draw Together join failed:', error.message);
         acknowledge?.({ ok: false, error: 'Could not join this drawing session.' });
+      });
+    });
+
+    socket.on('canvas:chat:activity:request', (payload = {}, acknowledge) => {
+      (async () => {
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          acknowledge?.({ ok: false, error: 'Invalid drawing conversation.' });
+          return;
+        }
+        const access = await authorizeChatCanvas(userId, payload.conversationType, payload.conversationId);
+        if (!access) {
+          acknowledge?.({ ok: false, error: 'You are not allowed to view activity in this conversation.' });
+          return;
+        }
+        const session = chatCanvasSessions.get(access.key);
+        if (session) session.memberIds = access.memberIds;
+        const participants = session ? canvasParticipants(session) : [];
+        acknowledge?.({
+          ok: true,
+          conversationType: access.conversationType,
+          conversationId: access.conversationId,
+          kind: 'state',
+          active: participants.length > 0,
+          participants,
+          ...(participants.length ? { strokes: session.strokes } : {}),
+        });
+      })().catch((error) => {
+        console.error('Draw Together activity request failed:', error.message);
+        acknowledge?.({ ok: false, error: 'Could not load drawing activity.' });
       });
     });
 
@@ -475,10 +579,12 @@ export function attachSocket(io) {
       session.pointCount += 1;
       session.redoStack = [];
       session.lastActive = Date.now();
-      io.to(session.room).emit('canvas:chat:stroke:start', {
+      const data = {
         stroke: { ...stroke, points: [point] },
         senderSocketId: socket.id,
-      });
+      };
+      io.to(session.room).emit('canvas:chat:stroke:start', data);
+      emitCanvasActivity(io, session, { kind: 'operation', operation: 'stroke:start', data });
       emitCanvasParticipants(io, session);
       acknowledge?.({ ok: true });
     });
@@ -508,12 +614,14 @@ export function attachSocket(io) {
       active.stroke.operationId = ++session.sequence;
       session.pointCount += points.length;
       session.lastActive = Date.now();
-      io.to(session.room).emit('canvas:chat:stroke:points', {
+      const data = {
         strokeId: active.stroke.id,
         points,
         operationId: active.stroke.operationId,
         senderSocketId: socket.id,
-      });
+      };
+      io.to(session.room).emit('canvas:chat:stroke:points', data);
+      emitCanvasActivity(io, session, { kind: 'operation', operation: 'stroke:points', data });
     });
 
     socket.on('canvas:chat:stroke:end', (payload = {}) => {
@@ -541,7 +649,9 @@ export function attachSocket(io) {
         session.redoStack.push(strokeId);
         const operationId = ++session.sequence;
         session.lastActive = Date.now();
-        io.to(session.room).emit('canvas:chat:undo', { strokeId, operationId });
+        const data = { strokeId, operationId };
+        io.to(session.room).emit('canvas:chat:undo', data);
+        emitCanvasActivity(io, session, { kind: 'operation', operation: 'undo', data });
         return;
       }
     });
@@ -557,7 +667,9 @@ export function attachSocket(io) {
         session.undoStack.push(strokeId);
         const operationId = ++session.sequence;
         session.lastActive = Date.now();
-        io.to(session.room).emit('canvas:chat:redo', { strokeId, operationId });
+        const data = { strokeId, operationId };
+        io.to(session.room).emit('canvas:chat:redo', data);
+        emitCanvasActivity(io, session, { kind: 'operation', operation: 'redo', data });
         return;
       }
     });
@@ -571,7 +683,9 @@ export function attachSocket(io) {
       session.redoStack = [];
       session.pointCount = 0;
       session.lastActive = Date.now();
-      io.to(session.room).emit('canvas:chat:clear', { operationId: ++session.sequence });
+      const data = { operationId: ++session.sequence };
+      io.to(session.room).emit('canvas:chat:clear', data);
+      emitCanvasActivity(io, session, { kind: 'operation', operation: 'clear', data });
       emitCanvasParticipants(io, session);
     });
 

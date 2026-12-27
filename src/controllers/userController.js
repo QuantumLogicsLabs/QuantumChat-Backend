@@ -11,6 +11,7 @@ import { appBaseUrl } from '../utils/mail.js';
 import { normalizeNotificationSettings } from '../utils/notificationSettings.js';
 import { isEmailLike, normalizePhone, phoneLookupVariants } from '../utils/phone.js';
 import { toObjectId } from '../utils/toObjectId.js';
+import { revokeGroupCanvasAccess } from '../socket/index.js';
 
 const HEX_64 = /^[0-9a-f]{64}$/i;
 
@@ -1057,6 +1058,7 @@ export async function deleteAccount(req, res) {
       } else {
         await group.save();
       }
+      revokeGroupCanvasAccess(req.app.get('io'), group._id, [userId]);
     }
 
     await Message.deleteMany({ $or: [{ from: userId }, { to: userId }] });
