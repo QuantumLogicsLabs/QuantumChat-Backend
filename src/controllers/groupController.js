@@ -14,6 +14,7 @@ import { notExpiredFilter, resolveExpiresAt } from '../utils/messageExpiry.js';
 import { viewerCanAccessStory, storyHasViewerEnvelope } from '../services/storyAccess.js';
 import { sealForPublicKey } from '../utils/sealedBox.js';
 import { toObjectId } from '../utils/toObjectId.js';
+import { refreshGroupCanvasMembers, revokeGroupCanvasAccess } from '../socket/index.js';
 
 
 const HEX_64 = /^[0-9a-f]{64}$/i;
@@ -283,6 +284,7 @@ export async function joinPublicGroup(req, res) {
     }
     group.members.push(req.user._id);
     await group.save();
+    refreshGroupCanvasMembers(req.app.get('io'), group._id, group.members);
     await GroupJoinRequest.deleteOne({ group: group._id, user: req.user._id });
     const populated = await loadGroup(group._id);
     const payload = populated.toPublicJSON();
@@ -415,6 +417,7 @@ export async function acceptJoinRequest(req, res) {
     if (!group.isMember(userId)) {
       group.members.push(userId);
       await group.save();
+      refreshGroupCanvasMembers(req.app.get('io'), group._id, group.members);
     }
     request.status = 'accepted';
     await request.save();
@@ -565,6 +568,7 @@ export async function joinViaInvite(req, res) {
     }
     group.members.push(req.user._id);
     await group.save();
+    refreshGroupCanvasMembers(req.app.get('io'), group._id, group.members);
     const populated = await loadGroup(group._id);
     const payload = populated.toPublicJSON();
     emitToMembers(req.app.get('io'), group.members, 'group:updated', payload);
@@ -981,6 +985,7 @@ export async function addMembers(req, res) {
     }
     group.members.push(...toAdd);
     await group.save();
+    refreshGroupCanvasMembers(req.app.get('io'), group._id, group.members);
     const populated = await loadGroup(group._id);
     const payload = populated.toPublicJSON();
     emitToMembers(req.app.get('io'), group.members, 'group:updated', payload);
@@ -1027,6 +1032,7 @@ export async function removeMember(req, res) {
         { $pull: { importantMessages: { messageId: { $in: deletedMessageIds } } } },
       );
       await Message.deleteMany({ group: id });
+      revokeGroupCanvasAccess(req.app.get('io'), id, before);
       emitToMembers(req.app.get('io'), before, 'group:deleted', { id });
       return res.json({ success: true, data: { id, deleted: true } });
     }
@@ -1038,6 +1044,7 @@ export async function removeMember(req, res) {
     }
     if (!group.admins.length) group.admins = [group.createdBy];
     await group.save();
+    revokeGroupCanvasAccess(req.app.get('io'), id, [memberId]);
     const populated = await loadGroup(group._id);
     const payload = populated.toPublicJSON();
     emitToMembers(req.app.get('io'), before, 'group:updated', payload);
@@ -1188,6 +1195,7 @@ export async function deleteGroup(req, res) {
       { $pull: { importantMessages: { messageId: { $in: deletedMessageIds } } } },
     );
     await Message.deleteMany({ group: id });
+    revokeGroupCanvasAccess(req.app.get('io'), id, members);
     emitToMembers(req.app.get('io'), members, 'group:deleted', { id });
     res.json({ success: true, data: { id, deleted: true } });
   } catch (err) {
