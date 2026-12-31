@@ -1,3 +1,4 @@
+import { attachDatabasePool } from '@vercel/functions';
 import mongoose from 'mongoose';
 import { ensureQuantumAIUser } from '../services/quantumAIUser.js';
 import { ensureQuantumLogicsSystemUser } from '../services/quantumLogicsSystemUser.js';
@@ -6,6 +7,16 @@ import { ensureQuantumLogicsSystemUser } from '../services/quantumLogicsSystemUs
 // call this on every request — cache the connection promise so we don't
 // reconnect (or race concurrent connects) each time.
 let connectionPromise;
+
+// Every warm Vercel instance holds its own pool, and the driver's default of
+// 100 sockets each can exhaust the Atlas free tier's 500-connection limit.
+// Once that happens the primary refuses all clients and the API returns 503.
+const CONNECT_OPTIONS = {
+  maxPoolSize: Number(process.env.MONGODB_MAX_POOL_SIZE) || 5,
+  maxIdleTimeMS: 5_000,
+  // Fail well before the driver's 30s default so clients can retry.
+  serverSelectionTimeoutMS: 8_000,
+};
 
 export function buildMongoUri() {
   if (process.env.MONGODB_URI) return process.env.MONGODB_URI;
@@ -30,10 +41,12 @@ export function connectDB() {
   if (!connectionPromise) {
     const uri = buildMongoUri();
     connectionPromise = mongoose
-      .connect(uri)
+      .connect(uri, CONNECT_OPTIONS)
       .then(async () => {
-        await ensureQuantumAIUser();
-        await ensureQuantumLogicsSystemUser();
+        // Closes idle sockets before Vercel suspends the instance; a suspended
+        // instance would otherwise keep them open on the database.
+        if (process.env.VERCEL) attachDatabasePool(mongoose.connection.getClient());
+        await Promise.all([ensureQuantumAIUser(), ensureQuantumLogicsSystemUser()]);
         console.log(`MongoDB connected: ${mongoose.connection.host}/${mongoose.connection.name}`);
       })
       .catch((err) => {
