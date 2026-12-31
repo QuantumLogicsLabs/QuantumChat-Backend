@@ -6,7 +6,13 @@ import {
   rememberMeExpiresIn,
   verifyToken,
 } from '../utils/generateToken.js';
-import { appBaseUrl, sendAppMail, shouldExposeEmailLinks } from '../utils/mail.js';
+import {
+  appBaseUrl,
+  assertMailAvailable,
+  sendAppMail,
+  shouldExposeEmailLinks,
+  smtpConfigured,
+} from '../utils/mail.js';
 import { buildOtpauthUrl, generateTotpSecret, verifyTotp } from '../utils/totp.js';
 import { registerSession } from './sessionController.js';
 import { generateTransliteratedNames } from '../services/transliterationService.js';
@@ -130,14 +136,16 @@ export async function register(req, res) {
     await user.save();
 
     const verifyUrl = `${appBaseUrl()}/verify-email?token=${verifyTokenRaw}`;
-    await sendAppMail({
+    // The account already exists at this point, so a mail problem must not fail
+    // the signup. The user can resend the email from the app.
+    const emailSent = await sendAppMail({
       to: user.email,
       subject: 'Verify your QuantumChat email',
       text: `Welcome to QuantumChat.\n\nVerify your email:\n${verifyUrl}\n\nThis link expires in 24 hours.`,
-    });
+    }).catch(() => false);
 
     const token = generateToken(user._id);
-    const payload = { token, user: user.toSelfJSON() };
+    const payload = { token, user: user.toSelfJSON(), emailSent };
     if (shouldExposeEmailLinks()) payload.verifyUrl = verifyUrl;
 
     res.status(201).json({ success: true, data: payload });
@@ -334,11 +342,14 @@ export async function forgotPassword(req, res) {
     const generic = {
       success: true,
       data: {
-        message:
-          'If an account exists for that email, password reset instructions were generated. This only resets login access — message keys stay on your devices.',
+        message: smtpConfigured()
+          ? 'If an account exists for that email, we sent it a password reset link. Check your spam folder too. This only resets login access — message keys stay on your devices.'
+          : 'If an account exists for that email, password reset instructions were generated. This only resets login access — message keys stay on your devices.',
       },
     };
     if (!email) return res.status(400).json({ success: false, error: 'email is required' });
+    // Checked before the lookup so the answer never reveals whether the account exists.
+    assertMailAvailable();
 
     const user = await User.findOne({ email });
     if (!user || user.isSystemUser) return res.json(generic);
@@ -355,7 +366,7 @@ export async function forgotPassword(req, res) {
     if (shouldExposeEmailLinks()) generic.data.resetUrl = resetUrl;
     res.json(generic);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 }
 
@@ -423,16 +434,21 @@ export async function resendVerification(req, res) {
     const verifyTokenRaw = user.createEmailVerifyToken();
     await user.save({ validateBeforeSave: false });
     const verifyUrl = `${appBaseUrl()}/verify-email?token=${verifyTokenRaw}`;
-    await sendAppMail({
+    const emailSent = await sendAppMail({
       to: user.email,
       subject: 'Verify your QuantumChat email',
       text: `Verify your email:\n${verifyUrl}\n\nExpires in 24 hours.`,
     });
-    const data = { message: 'Verification email generated', user: user.toSelfJSON() };
+    const data = {
+      message: emailSent
+        ? 'Verification email sent. Check your inbox and spam folder.'
+        : 'Verification link generated (this server does not send email)',
+      user: user.toSelfJSON(),
+    };
     if (shouldExposeEmailLinks()) data.verifyUrl = verifyUrl;
     res.json({ success: true, data });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 }
 

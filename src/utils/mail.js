@@ -3,7 +3,8 @@ import nodemailer from 'nodemailer';
 /**
  * Lightweight mail helper.
  * When SMTP_HOST + SMTP_USER + SMTP_PASS are set, sends via nodemailer.
- * Otherwise falls back to console.log (local/dev).
+ * Otherwise local/dev logs the email instead, and production refuses with a
+ * MailError so callers never report an email that was not sent.
  * Set FRONTEND_URL (or PUBLIC_APP_URL) to the public website origin for
  * invite / email links. CLIENT_URL / CORS_ORIGINS are used as fallbacks;
  * localhost is never chosen in production.
@@ -48,8 +49,24 @@ export function shouldExposeEmailLinks() {
   return process.env.EXPOSE_EMAIL_LINKS === '1' || process.env.NODE_ENV !== 'production';
 }
 
-function smtpConfigured() {
+export function smtpConfigured() {
   return Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+}
+
+/** Email could not be sent. `message` is safe to show to the user. */
+export class MailError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = 'MailError';
+    this.status = status;
+  }
+}
+
+/** Throws if this server has no way to deliver email (or to hand the link back for QA). */
+export function assertMailAvailable() {
+  if (smtpConfigured() || shouldExposeEmailLinks()) return;
+  console.error('[mail] SMTP_HOST, SMTP_USER and SMTP_PASS are not set, so no email can be sent');
+  throw new MailError("This server isn't set up to send email yet, so nothing was sent.", 503);
 }
 
 let transporter;
@@ -65,21 +82,34 @@ function getTransporter() {
         user: process.env.SMTP_USER,
         pass: process.env.SMTP_PASS,
       },
+      // nodemailer waits up to 2 minutes by default, longer than a serverless
+      // function lives, which would turn a bad host into an unexplained timeout.
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
     });
   }
   return transporter;
 }
 
+/**
+ * Resolves to true once the mail server has accepted the email, or false when
+ * it was only logged (local/dev without SMTP). Throws MailError otherwise.
+ */
 export async function sendAppMail({ to, subject, text }) {
-  const payload = { to, subject, text, at: new Date().toISOString() };
-
+  assertMailAvailable();
   const transport = getTransporter();
   if (!transport) {
-    console.log('[mail]', JSON.stringify(payload));
-    return payload;
+    console.log('[mail]', JSON.stringify({ to, subject, text, at: new Date().toISOString() }));
+    return false;
   }
 
   const from = process.env.SMTP_FROM || process.env.SMTP_USER;
-  await transport.sendMail({ from, to, subject, text });
-  return payload;
+  try {
+    await transport.sendMail({ from, to, subject, text });
+  } catch (err) {
+    console.error(`[mail] could not send "${subject}":`, err.message);
+    throw new MailError("The email couldn't be sent. Please try again in a few minutes.", 502);
+  }
+  return true;
 }
