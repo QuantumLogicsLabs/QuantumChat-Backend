@@ -33,6 +33,7 @@ import {
   getCloudinaryDiagnostics,
   hasCloudinaryCredentials,
 } from './storage/cloudinaryEnv.js';
+import { smtpConfigured } from './utils/mail.js';
 export function createApp() {
   const app = express();
 
@@ -90,6 +91,7 @@ app.use('/api/activity', activityRoutes);
         status: 'ok',
         cloudinaryConfigured: hasCloudinaryCredentials(),
         cloudinary,
+        mailConfigured: smtpConfigured(),
         database: mongoConnected
           ? { connected: true, name: mongoose.connection.name, host: mongoose.connection.host }
           : { connected: false },
